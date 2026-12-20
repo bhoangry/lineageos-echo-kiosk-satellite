@@ -1,0 +1,40 @@
+#
+# SPDX-FileCopyrightText: 2026 The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# What only the Echo (2nd gen) gets on top of its device tree and the
+# layer both Echo Dots share (vendor/kiosk-satellite/config/dot.mk).
+# stage-tree.sh copies device/radar/ to device/kiosk-satellite/radar in
+# the tree.
+#
+
+$(call inherit-product, vendor/kiosk-satellite/config/dot.mk)
+
+LOCAL_PATH := device/kiosk-satellite/radar
+
+# Media volume 11 of 15 on a fresh install, which Kiosk Satellite shows as
+# 75%: the master volume the Echo wants, which is much louder than a Dot.
+# The assistant (70%) and music (100%) volumes are Kiosk Satellite's own
+# settings, not the image's: set them in the app.
+PRODUCT_PROPERTY_OVERRIDES += \
+    ro.config.media_vol_default=11
+
+# The speaker output never goes to standby (issue #21). Every standby
+# switches the amplifier off, so a wake chime after a few seconds of silence
+# popped when it came back on. This is the longest delay AudioFlinger takes,
+# about 49 days of silence. Bluetooth outputs still idle after the usual 3
+# seconds (patches/biscuit/frameworks/av).
+PRODUCT_PROPERTY_OVERRIDES += \
+    ro.audio.flinger_standbytime_ms=4294967295
+
+# Always on mains: mt8163-common then keeps all four cores online.
+PRODUCT_PROPERTY_OVERRIDES += \
+    ro.vendor.power.wall_powered=true
+
+# Shared storage on sdcardfs instead of FUSE. With FUSE, MediaProvider runs
+# all the time to serve /storage/emulated, which cost about 19 MB more. Both
+# properties are needed: StorageManagerService resets persist.sys.fuse from
+# the settings_fuse flag at boot.
+PRODUCT_SYSTEM_DEFAULT_PROPERTIES += \
+    persist.sys.fuse=false \
+    persist.sys.fflag.override.settings_fuse=false

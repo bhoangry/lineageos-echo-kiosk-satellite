@@ -31,7 +31,7 @@ cc_library_shared {
     name: "audio.primary.biscuit",
     relative_install_path: "hw",
     vendor: true,
-    srcs: ["audio_hw.c"],
+    srcs: ["audio_hw.c", "radar_voicing.c"],
     static_libs: ["libbiscuit_mic_beam", "libbiscuit_pcm"],
     header_libs: ["libhardware_headers"],
     shared_libs: ["libcutils", "libhardware", "liblog", "libtinyalsa"],

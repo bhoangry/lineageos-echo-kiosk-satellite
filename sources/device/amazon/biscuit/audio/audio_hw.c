@@ -24,6 +24,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -38,6 +39,7 @@
 #include "biscuit_pcm.h"
 #include "fireos_audio.h"
 #include "mic_beam.h"
+#include "radar_voicing.h"
 
 _Static_assert(offsetof(struct fireos_port_config, ext) == offsetof(struct audio_port_config, flags),
                "fireos_port_config must match audio_port_config up to flags");
@@ -144,6 +146,37 @@ static int set_ctl_values(struct mixer* mixer, const char* name, int left, int r
 #define SPK_GAIN_MIN_DB (-6)
 #define SPK_GAIN_MAX_DB 29
 
+/*
+ * The Echo (2nd gen), codename radar, is a biscuit with two speakers: HPL
+ * drives the tweeter and HPR the woofer. The image for it sets
+ * ro.product.device to radar. A biscuit image on a radar is told by Amazon's
+ * device type, when this process may read it.
+ */
+#define RADAR_DEVICE_TYPE_ID "A7WXQPH584YP"
+/* The tweeter plays at +13 dB and the woofer 6 dB above it (radar-audio.sh),
+ * which gives back the 10 dB of headroom the voicing takes. */
+#define RADAR_SPK_GAIN_DEFAULT_DB 13
+#define RADAR_WOOFER_EXTRA_DB 6
+
+static bool is_radar(void) {
+    static int radar = -1;
+
+    if (radar < 0) {
+        char device[PROPERTY_VALUE_MAX] = "";
+        char id[32] = "";
+        FILE* f;
+
+        property_get("ro.product.device", device, "");
+        radar = strcmp(device, "radar") == 0;
+        if (!radar && (f = fopen("/proc/idme/device_type_id", "r"))) {
+            if (fgets(id, sizeof(id), f)) radar = strncmp(id, RADAR_DEVICE_TYPE_ID, strlen(RADAR_DEVICE_TYPE_ID)) == 0;
+            fclose(f);
+        }
+        ALOGI("radar: %d", radar);
+    }
+    return radar;
+}
+
 static void apply_speaker_route(void) {
     struct mixer* mixer = mixer_open(BISCUIT_CARD);
 
@@ -154,13 +187,19 @@ static void apply_speaker_route(void) {
     set_ctl_enum(mixer, "HPL Output Mixer L_DAC Switch", "On", 1);
     set_ctl_enum(mixer, "HPR Output Mixer R_DAC Switch", "On", 1);
     set_ctl_enum(mixer, "Audio_DacMux_Setting", "Off", 0);
-    set_ctl_enum(mixer, "Right Channel Only", "On", 1);
+    /* Right Channel Only mutes the left DAC, which is the radar's tweeter. */
+    if (is_radar()) {
+        set_ctl_enum(mixer, "Right Channel Only", "Off", 0);
+    } else {
+        set_ctl_enum(mixer, "Right Channel Only", "On", 1);
+    }
     set_ctl_enum(mixer, "MFP Gpio Mute", "Off", 0);
     mixer_close(mixer);
 }
 
 static int speaker_gain_db(void) {
-    int gain = property_get_int32("persist.biscuit.spk_gain_db", SPK_GAIN_DEFAULT_DB);
+    int gain = property_get_int32("persist.biscuit.spk_gain_db",
+                                  is_radar() ? RADAR_SPK_GAIN_DEFAULT_DB : SPK_GAIN_DEFAULT_DB);
 
     if (gain < SPK_GAIN_MIN_DB) gain = SPK_GAIN_MIN_DB;
     if (gain > SPK_GAIN_MAX_DB) gain = SPK_GAIN_MAX_DB;
@@ -176,8 +215,12 @@ static void apply_speaker_gain(int gain) {
         ALOGE("mixer_open(%d) failed", BISCUIT_CARD);
         return;
     }
-    /* The control counts from -6 dB in 1 dB steps. */
-    set_ctl_values(mixer, "HP Driver Gain Volume", gain - SPK_GAIN_MIN_DB, gain - SPK_GAIN_MIN_DB);
+    /* The control counts from -6 dB in 1 dB steps. On the radar the left
+     * value is HPL, the tweeter, and the right HPR, the woofer. */
+    int right = is_radar() ? gain + RADAR_WOOFER_EXTRA_DB : gain;
+
+    if (right > SPK_GAIN_MAX_DB) right = SPK_GAIN_MAX_DB;
+    set_ctl_values(mixer, "HP Driver Gain Volume", gain - SPK_GAIN_MIN_DB, right - SPK_GAIN_MIN_DB);
     mixer_close(mixer);
 }
 
@@ -231,6 +274,9 @@ struct biquad {
 struct speaker_tuning {
     bool hpf;
     bool limiter;
+    /* The radar's voicing: (L+R)/2 through its biquads, to both speakers. */
+    bool radar;
+    struct biquad voicing[RADAR_VOICING_SECTIONS];
     struct biquad sections[SPK_HPF_SECTIONS];
     float gain;
     float release;
@@ -287,8 +333,26 @@ static void speaker_tuning_load(struct biscuit_stream_out* out) {
 
     t->hpf = false;
     t->limiter = false;
+    t->radar = false;
     if (!out->pcm16 || out->channels < 1 || out->channels > SPK_MAX_CHANNELS || out->rate == 0) {
         return;
+    }
+    if (is_radar() && out->channels == 2) {
+        float c[RADAR_VOICING_SECTIONS][5];
+
+        radar_voicing_design(c, (float)out->rate);
+        for (i = 0; i < RADAR_VOICING_SECTIONS; i++) {
+            struct biquad* bq = &t->voicing[i];
+
+            bq->b0 = c[i][0];
+            bq->b1 = c[i][1];
+            bq->b2 = c[i][2];
+            bq->a1 = c[i][3];
+            bq->a2 = c[i][4];
+            memset(bq->z1, 0, sizeof(bq->z1));
+            memset(bq->z2, 0, sizeof(bq->z2));
+        }
+        t->radar = true;
     }
     if (hz > 0 && hz < (int)out->rate / 4) {
         for (i = 0; i < SPK_HPF_SECTIONS; i++) {
@@ -310,7 +374,10 @@ static const void* speaker_tuning_process(struct biscuit_stream_out* out, const 
     size_t f;
     int c, s;
 
-    if (!t->hpf && !t->limiter) return buffer;
+    /* The voicing is for the speaker: the line out jack stays as it is. */
+    bool radar = t->radar && (out->device & AUDIO_DEVICE_OUT_SPEAKER);
+
+    if (!radar && !t->hpf && !t->limiter) return buffer;
     if (bytes > t->scratch_bytes) {
         int16_t* grown = realloc(t->scratch, bytes);
         if (!grown) return buffer;
@@ -321,9 +388,20 @@ static const void* speaker_tuning_process(struct biscuit_stream_out* out, const 
     for (f = 0; f < frames; f++) {
         float v[SPK_MAX_CHANNELS];
         float peak = 0.0f;
+        float mono = 0.0f;
 
+        if (radar) {
+            mono = (in[f * 2] + in[f * 2 + 1]) / 65536.0f;
+            for (s = 0; s < RADAR_VOICING_SECTIONS; s++) {
+                struct biquad* bq = &t->voicing[s];
+                float y = bq->b0 * mono + bq->z1[0];
+                bq->z1[0] = bq->b1 * mono - bq->a1 * y + bq->z2[0];
+                bq->z2[0] = bq->b2 * mono - bq->a2 * y;
+                mono = y;
+            }
+        }
         for (c = 0; c < out->channels; c++) {
-            float x = in[f * out->channels + c] / 32768.0f;
+            float x = radar ? mono : in[f * out->channels + c] / 32768.0f;
             if (t->hpf) {
                 for (s = 0; s < SPK_HPF_SECTIONS; s++) {
                     struct biquad* bq = &t->sections[s];

@@ -105,4 +105,34 @@ stage >/dev/null
 grep -qx 'b patched' "$TREE/device/amazon/dot/product.mk" || fail "patch lost after a source change"
 grep -qx 'd' "$TREE/device/amazon/dot/product.mk" || fail "source change not staged"
 
+# radar takes biscuit's patches, then its own, and crown none of them after it.
+printf 'bis\n' >"$TREE/frameworks/av/bis.txt"
+git -C "$TREE/frameworks/av" add bis.txt
+git -C "$TREE/frameworks/av" -c user.name=t -c user.email=t@t commit -qm bis
+mkdir -p "$REPO/device/radar" "$REPO/patches/biscuit/frameworks/av" "$REPO/patches/radar/frameworks/av"
+echo '# radar' >"$REPO/device/radar/device.mk"
+cat >"$REPO/patches/biscuit/frameworks/av/0001-bis.patch" <<'EOF2'
+bis
+
+--- a/bis.txt
++++ b/bis.txt
+@@ -1 +1 @@
+-bis
++bis biscuit
+EOF2
+cat >"$REPO/patches/radar/frameworks/av/0001-radar.patch" <<'EOF2'
+radar
+
+--- a/bis.txt
++++ b/bis.txt
+@@ -1 +1 @@
+-bis biscuit
++bis biscuit radar
+EOF2
+DEVICE=radar LINEAGE_TREE="$TREE" "$REPO/scripts/stage-tree.sh" >/dev/null
+grep -qx 'bis biscuit radar' "$TREE/frameworks/av/bis.txt" || fail "radar did not get biscuit's patches and then its own"
+[[ -f "$TREE/device/kiosk-satellite/radar/device.mk" ]] || fail "radar's device layer not staged"
+stage >/dev/null
+grep -qx 'bis' "$TREE/frameworks/av/bis.txt" || fail "crown kept the patches of radar and biscuit"
+
 echo "PASS test-stage-tree"

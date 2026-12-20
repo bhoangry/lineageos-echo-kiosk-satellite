@@ -18,14 +18,18 @@ STATE_FILE="$STATE_DIR/patches.sha256"
 TOUCHED_FILE="$STATE_DIR/touched-files"
 
 case "$DEVICE" in
-  crown|cronos|checkers|athena|biscuit|donut) ;;
-  *) echo "ERROR: set DEVICE to crown, cronos, checkers, athena, biscuit or donut" >&2; exit 1 ;;
+  crown|cronos|checkers|athena|biscuit|donut|radar) ;;
+  *) echo "ERROR: set DEVICE to crown, cronos, checkers, athena, biscuit, donut or radar" >&2; exit 1 ;;
 esac
 
 [[ -d "$TREE/build" ]] || { echo "ERROR: LineageOS 18.1 not synced at $TREE" >&2; exit 1; }
 [[ -d "$TREE/device/amazon/mt8163-common" ]] || { echo "ERROR: amazon-oss sources missing; run scripts/sync.sh" >&2; exit 1; }
 
-PATCH_SETS=("$TREE/patches" "$REPO_ROOT/patches/common" "$REPO_ROOT/patches/$DEVICE")
+PATCH_SETS=("$TREE/patches" "$REPO_ROOT/patches/common")
+# radar is biscuit's board (kernel included) with another speaker, so it takes
+# biscuit's patches before its own.
+if [[ "$DEVICE" == radar ]]; then PATCH_SETS+=("$REPO_ROOT/patches/biscuit"); fi
+PATCH_SETS+=("$REPO_ROOT/patches/$DEVICE")
 
 copy_dir() {
   local src="$1" dst="$2"
